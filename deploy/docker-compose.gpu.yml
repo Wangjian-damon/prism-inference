@@ -58,7 +58,16 @@ services:
       PRISM_LLM_UPSTREAM_URL: ${PRISM_LLM_UPSTREAM_URL:-http://ollama:11434}
       PRISM_LLM_API_STYLE: ${PRISM_LLM_API_STYLE:-ollama}
       PRISM_LLM_MODEL: ${PRISM_LLM_MODEL:-qwen3:4b-instruct-2507-q4_K_M}
+      PRISM_LLM_REASONING_UPSTREAM_URL: ${PRISM_LLM_REASONING_UPSTREAM_URL:-}
+      PRISM_LLM_REASONING_API_STYLE: ${PRISM_LLM_REASONING_API_STYLE:-openai}
+      PRISM_LLM_REASONING_MODEL: ${PRISM_LLM_REASONING_MODEL:-deepseek-reasoner}
+      PRISM_LLM_REASONING_KEY: ${PRISM_LLM_REASONING_KEY:-}
+      PRISM_TENANT_POLICIES_JSON: ${PRISM_TENANT_POLICIES_JSON:-}
+      PRISM_AUDIT_LEDGER_PATH: ${PRISM_AUDIT_LEDGER_PATH:-/data/audit/l1-ledger.jsonl}
+      PRISM_FLYWHEEL_STATE_PATH: ${PRISM_FLYWHEEL_STATE_PATH:-/data/flywheel/l1-hotwords.json}
       PRISM_OCR_UPSTREAM_URL: ${PRISM_OCR_UPSTREAM_URL:-}
+    volumes:
+      - prism_gateway_data:/data
 
   # 可选：自动申请与续期 Let's Encrypt HTTPS 证书（手机浏览器录音必需 HTTPS）
   caddy:
@@ -92,6 +101,7 @@ services:
 
 volumes:
   prism_models:
+  prism_gateway_data:
   caddy_data:
   caddy_config:
   ollama_data:

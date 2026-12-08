@@ -49,7 +49,7 @@
 | `POST /v2/llm/chat/stream` | Bearer | V2 SSE 流式对话与 Tool Calling（兼容 `POST /v1/chat/completions`，统一 Ollama/vLLM 流并支持打断中止） |
 | `POST /v2/tts/synthesize/stream` | Bearer | V2 流式语音合成（兼容 `POST /v1/audio/speech`，支持 CosyVoice 2 / OpenAI-Speech 实时 PCM16 输出） |
 
-> V2 实时流式协议与 `prism-live` 私有化对接说明详见 [`docs/V2_STREAMING_PROTOCOL.md`](./docs/V2_STREAMING_PROTOCOL.md)；企业五层语音智能体架构蓝图见 [`docs/ENTERPRISE_VOICE_ARCHITECTURE.md`](./docs/ENTERPRISE_VOICE_ARCHITECTURE.md)。
+> V2 实时流式协议与 `prism-live` 私有化对接说明详见 [`docs/V2_STREAMING_PROTOCOL.md`](./docs/V2_STREAMING_PROTOCOL.md)；企业五层语音智能体架构蓝图见 [`docs/ENTERPRISE_VOICE_ARCHITECTURE.md`](./docs/ENTERPRISE_VOICE_ARCHITECTURE.md)；**外部业务系统接入（SDK / iframe 嵌入 / Docker 一体化交付）见 [`docs/INTEGRATION_GUIDE.md`](./docs/INTEGRATION_GUIDE.md)**。
 
 ---
 
