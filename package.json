@@ -5,6 +5,9 @@
   "license": "MIT",
   "type": "module",
   "description": "Private multimodal inference gateway and form-aware high-accuracy ASR service aligned with form-schema External Provider SPI",
+  "bin": {
+    "prism-inference": "./bin/prism-inference.mjs"
+  },
   "exports": {
     ".": "./sdk/formSchemaSpiClient.mjs",
     "./sdk": "./sdk/formSchemaSpiClient.mjs",
