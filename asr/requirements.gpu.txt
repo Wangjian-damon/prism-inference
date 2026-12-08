@@ -1,0 +1,8 @@
+# Prism Inference Python ASR 生产依赖（Linux NVIDIA GPU / Google Cloud Run L4 / Colab）
+# 说明：
+# - PyTorch 与 torchaudio 由基础 CUDA 镜像（或 Colab 运行时）预装，切勿在 requirements 中无约束升级，
+#   Dockerfile 会自动锁定基础镜像中的 torch/torchaudio 版本作为 pip constraints，防止破坏 CUDA 匹配。
+# - 容器内系统依赖：ffmpeg（用于统一转码 iOS mp4 / Android webm / 微信 mp3 -> 16kHz 单声道 WAV）
+funasr>=1.1.12
+modelscope>=1.18.0
+soundfile>=0.12.1

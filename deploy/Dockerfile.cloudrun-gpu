@@ -1,0 +1,57 @@
+# Google Cloud Run NVIDIA L4 (24GB) 单容器一体化镜像
+# 特性：
+# - 单容器内同时运行 Python FunASR SeACo GPU 微服务（127.0.0.1:8081）+ Node 统一推理网关（0.0.0.0:$PORT）
+# - 后台异步预热 + /v1/ready 严格就绪探针，避免冷启动期间提前接流报错
+# - 内置构建期模型预下载（PRELOAD_MODELS=1），大幅压缩 Cloud Run 从 0 冷启动时间
+# - Cloud Run 自动提供官方 HTTPS 域名 + 按秒计费 + 闲置缩容至 0（零闲置费用）
+
+FROM pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    HOST=0.0.0.0 \
+    PORT=8080 \
+    ASR_HOST=127.0.0.1 \
+    ASR_PORT=8081 \
+    PRISM_ASR_BACKEND=http \
+    PRISM_ASR_UPSTREAM_URL=http://127.0.0.1:8081 \
+    PRISM_PYTHON_ASR_BACKEND=funasr \
+    PRISM_ASR_WARMUP=1 \
+    PRISM_ASR_WARMUP_ASYNC=1 \
+    MODELSCOPE_CACHE=/models/modelscope
+
+WORKDIR /app
+
+# 安装 ffmpeg 与 Node.js 22 LTS
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg \
+      libsndfile1 \
+      curl \
+      ca-certificates \
+      gnupg \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY asr/requirements.gpu.txt ./asr/requirements.gpu.txt
+# 锁定基础镜像中预装的 CUDA 版 torch/torchaudio，防止 pip 安装依赖时误升级破坏 CUDA 匹配
+RUN pip list --format=freeze | grep -iE '^(torch|torchaudio|torchvision)==' > /tmp/torch-constraints.txt || true \
+    && pip install --no-cache-dir -c /tmp/torch-constraints.txt -r asr/requirements.gpu.txt \
+    && rm -f /tmp/torch-constraints.txt
+
+COPY package.json ./
+COPY gateway ./gateway
+COPY sdk ./sdk
+COPY asr ./asr
+COPY deploy/cloudrun-entrypoint.sh ./deploy/cloudrun-entrypoint.sh
+RUN chmod +x ./deploy/cloudrun-entrypoint.sh
+
+# Cloud Run 无持久化本地卷，默认在镜像构建期预拉取 FunASR SeACo + VAD + Punc 权重（约 1.2GB）
+ARG PRELOAD_MODELS=1
+RUN if [ "$PRELOAD_MODELS" = "1" ]; then \
+      PYTHONPATH=/app/asr python3 -c "from backends.funasr_backend import FunAsrSeacoBackend; FunAsrSeacoBackend(device='cpu').warmup()"; \
+    fi
+
+EXPOSE 8080
+
+ENTRYPOINT ["./deploy/cloudrun-entrypoint.sh"]

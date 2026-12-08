@@ -1,0 +1,25 @@
+{
+  "name": "prism-inference",
+  "version": "1.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Private multimodal inference gateway and form-aware high-accuracy ASR service aligned with form-schema External Provider SPI",
+  "exports": {
+    ".": "./sdk/formSchemaSpiClient.mjs",
+    "./sdk": "./sdk/formSchemaSpiClient.mjs",
+    "./live": "./sdk/prismLiveClient.mjs",
+    "./gateway": "./gateway/server.mjs",
+    "./hotwords": "./gateway/hotwords.mjs"
+  },
+  "scripts": {
+    "start": "node gateway/index.mjs",
+    "dev": "PRISM_DEV_OPEN_AUTH=1 node gateway/index.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:py": "python3 -m unittest discover -s tests -p 'test_*.py'",
+    "smoke": "node scripts/smoke-test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

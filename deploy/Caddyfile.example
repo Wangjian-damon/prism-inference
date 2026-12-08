@@ -1,0 +1,15 @@
+# 复制为 deploy/Caddyfile 并将域名替换为您自己的已解析域名
+# Caddy 将自动申请并续期 Let's Encrypt HTTPS 证书，满足移动端 getUserMedia 麦克风授权要求
+
+inference.your-domain.com {
+    encode zstd gzip
+
+    # 限制单请求体上限，防止恶意大包
+    request_body {
+        max_size 20MB
+    }
+
+    reverse_proxy prism-gateway:8080 {
+        header_up X-Real-IP {remote_host}
+    }
+}

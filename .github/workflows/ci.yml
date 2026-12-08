@@ -1,0 +1,47 @@
+name: Prism Inference CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-lint:
+    name: Node + Python Tests & Script Checks
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system audio tools (ffmpeg + libsndfile)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libsndfile1
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Node.js gateway & SDK test suite
+        run: npm test
+
+      - name: Run Python ASR microservice test suite
+        run: npm run test:py
+
+      - name: Validate shell deploy scripts & Colab notebook syntax
+        run: |
+          bash -n deploy/cloudrun-entrypoint.sh
+          bash -n deploy/deploy-cloudrun.sh
+          node --check scripts/smoke-test.mjs
+          python3 -c "import ast, json; nb=json.load(open('notebooks/colab_verify_funasr.ipynb')); assert nb['nbformat']==4; [ast.parse(''.join(c['source'])) for c in nb['cells'] if c['cell_type']=='code']; print('Notebook syntax OK')"

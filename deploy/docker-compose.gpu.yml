@@ -1,0 +1,97 @@
+# 自建 Linux NVIDIA GPU 一键编排（单卡 16G/24G，如 RTX 4060 Ti 16G / RTX 4090 / L4 / T4）
+#
+# 基础启动（统一推理网关 + FunASR SeACo GPU 语音服务）：
+#   docker compose -f deploy/docker-compose.gpu.yml up -d --build
+#
+# 附带 Caddy 自动 HTTPS（需先准备 deploy/Caddyfile 并解析域名）：
+#   docker compose -f deploy/docker-compose.gpu.yml --profile https up -d --build
+#
+# 附带私有 Ollama 结构化抽取引擎（共享同一张 GPU）：
+#   docker compose -f deploy/docker-compose.gpu.yml --profile llm up -d --build
+
+services:
+  prism-asr:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.asr-gpu
+      args:
+        PRELOAD_MODELS: ${PRELOAD_MODELS:-0}
+    restart: unless-stopped
+    environment:
+      ASR_HOST: 0.0.0.0
+      ASR_PORT: 8081
+      PRISM_PYTHON_ASR_BACKEND: funasr
+      PRISM_ASR_WARMUP: "1"
+      PRISM_ASR_WARMUP_ASYNC: "1"
+      MODELSCOPE_CACHE: /models/modelscope
+    volumes:
+      - prism_models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  prism-gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.gateway
+    restart: unless-stopped
+    depends_on:
+      prism-asr:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      PRISM_API_KEYS: ${PRISM_API_KEYS:?请在 .env 中配置 PRISM_API_KEYS}
+      PRISM_DEV_OPEN_AUTH: "0"
+      PRISM_CORS_ORIGIN: ${PRISM_CORS_ORIGIN:-*}
+      PRISM_ASR_BACKEND: http
+      PRISM_ASR_UPSTREAM_URL: http://prism-asr:8081
+      PRISM_ASR_MAX_CONCURRENCY: ${PRISM_ASR_MAX_CONCURRENCY:-1}
+      PRISM_ASR_MAX_QUEUE: ${PRISM_ASR_MAX_QUEUE:-24}
+      PRISM_ASR_TIMEOUT_MS: ${PRISM_ASR_TIMEOUT_MS:-45000}
+      PRISM_LLM_UPSTREAM_URL: ${PRISM_LLM_UPSTREAM_URL:-http://ollama:11434}
+      PRISM_LLM_API_STYLE: ${PRISM_LLM_API_STYLE:-ollama}
+      PRISM_LLM_MODEL: ${PRISM_LLM_MODEL:-qwen3:4b-instruct-2507-q4_K_M}
+      PRISM_OCR_UPSTREAM_URL: ${PRISM_OCR_UPSTREAM_URL:-}
+
+  # 可选：自动申请与续期 Let's Encrypt HTTPS 证书（手机浏览器录音必需 HTTPS）
+  caddy:
+    profiles: ["https"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - prism-gateway
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  # 可选：同机私有结构化推理引擎（启动后执行 docker exec ... ollama pull qwen3:4b-instruct-2507-q4_K_M）
+  ollama:
+    profiles: ["llm"]
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  prism_models:
+  caddy_data:
+  caddy_config:
+  ollama_data:
