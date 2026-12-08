@@ -67,6 +67,7 @@ export function loadConfig(envOverride = null) {
     maxBodyBytes: posInt(env.PRISM_MAX_BODY_BYTES, 16 * 1024 * 1024, 64 * 1024, 64 * 1024 * 1024),
     rateLimitPerMin: posInt(env.PRISM_RATE_LIMIT_PER_MIN, 120, 0, 100000),
     auditLedgerPath: String(env.PRISM_AUDIT_LEDGER_PATH || '').trim(),
+    flywheelStatePath: String(env.PRISM_FLYWHEEL_STATE_PATH || '').trim(),
 
     asr: {
       backend: (env.PRISM_ASR_BACKEND || 'http').trim().toLowerCase(),

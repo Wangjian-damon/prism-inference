@@ -19,6 +19,7 @@ import crypto from 'node:crypto'
 import { createAuditLedger, sanitizeAuditValue } from './auditLedger.mjs'
 import { createAuthenticator } from './auth.mjs'
 import { createFinOpsMeter, estimateTokenCount } from './finops.mjs'
+import { createHotwordFlywheel } from './hotwordFlywheel.mjs'
 import { createTieredLlmRouter } from './modelRouter.mjs'
 import { BoundedGpuQueue } from './queue.mjs'
 import { createRateLimiter } from './rateLimit.mjs'
@@ -110,6 +111,8 @@ export function createPrismGateway(config, overrides = {}) {
   const ttsClient = overrides.ttsClient || createTtsBackendClient(config.tts)
   const auditLedger =
     overrides.auditLedger || (config.auditLedgerPath ? createAuditLedger({ filePath: config.auditLedgerPath }) : null)
+  const hotwordFlywheel =
+    overrides.hotwordFlywheel || createHotwordFlywheel({ statePath: config.flywheelStatePath || '' })
   const logger = overrides.logger || ((entry) => console.log(JSON.stringify(entry)))
   const startedAt = new Date().toISOString()
 
@@ -157,7 +160,25 @@ export function createPrismGateway(config, overrides = {}) {
     if (route === '/v2/tts/synthesize/stream' || route === '/v1/audio/speech') return 'l1.tts.stream'
     if (route === '/v1/extract/structured') return 'l1.extract.structured'
     if (route === '/v1/ocr/recognize') return 'l1.ocr.recognize'
+    if (/^\/v1\/flywheel\/candidates\/[^/]+\/approve$/.test(route)) return 'l1.flywheel.approved'
+    if (/^\/v1\/flywheel\/candidates\/[^/]+\/reject$/.test(route)) return 'l1.flywheel.rejected'
+    if (route === '/v1/flywheel/signals') return 'l1.flywheel.signal'
     return 'l1.gateway.request'
+  }
+
+  function mergePublishedHotwords(callerHotwords = []) {
+    const published = hotwordFlywheel.getPublishedHotwords()
+    if (published.length === 0) return callerHotwords
+    const seen = new Set()
+    const merged = []
+    for (const w of [...callerHotwords, ...published]) {
+      const clean = String(w || '').trim()
+      if (!clean || seen.has(clean)) continue
+      seen.add(clean)
+      merged.push(clean)
+      if (merged.length >= 96) break
+    }
+    return merged
   }
 
   function auditLog(reqId, route, status, extra = {}) {
@@ -294,6 +315,20 @@ export function createPrismGateway(config, overrides = {}) {
         return sendJson(req, res, 200, { ok: true, enabled: true, ...auditLedger.verifyChain() })
       }
 
+      // L5 Hotword Self-Evolution Flywheel APIs
+      if (req.method === 'GET' && pathname === '/v1/flywheel/candidates') {
+        const status = url.searchParams.get('status') || ''
+        const domain = url.searchParams.get('domain') || ''
+        const candidates = hotwordFlywheel.listCandidates({ status, domain })
+        return sendJson(req, res, 200, { ok: true, total: candidates.length, candidates })
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/flywheel/published') {
+        const domain = url.searchParams.get('domain') || ''
+        const hotwords = hotwordFlywheel.getPublishedHotwords(domain)
+        return sendJson(req, res, 200, { ok: true, count: hotwords.length, hotwords })
+      }
+
       // 3) 业务写入/推理路由执行单 Key 滑动窗口限流（防止单个异常调用方打满全局 GPU 队列）
       if (req.method === 'POST') {
         const bucketKey =
@@ -320,6 +355,74 @@ export function createPrismGateway(config, overrides = {}) {
             },
           )
         }
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/flywheel/signals') {
+        const body = await readJsonBody(req, config.maxBodyBytes)
+        const tenantId = auth.tenantId || auth.keyHint || 'default'
+        const recorded = hotwordFlywheel.recordSignal({
+          term: body.term,
+          variant: body.variant,
+          domain: body.domain || 'general',
+          tenantId,
+          source: body.source || 'api_signal',
+        })
+        auditLog(reqId, pathname, recorded.accepted ? 200 : 400, {
+          traceId,
+          tenantId,
+          keyHint: auth.keyHint,
+          accepted: recorded.accepted,
+          reason: recorded.reason,
+        })
+        return sendJson(req, res, recorded.accepted ? 200 : 400, {
+          ok: recorded.accepted,
+          ...recorded,
+          reqId,
+        })
+      }
+
+      const flywheelApproveMatch =
+        req.method === 'POST' ? pathname.match(/^\/v1\/flywheel\/candidates\/([^/]+)\/approve$/) : null
+      if (flywheelApproveMatch) {
+        const body = await readJsonBody(req, config.maxBodyBytes)
+        const tenantId = auth.tenantId || auth.keyHint || 'default'
+        const candidate = hotwordFlywheel.approveCandidate(flywheelApproveMatch[1], {
+          reviewer: body.reviewer || auth.keyHint || 'operator',
+        })
+        auditLog(reqId, pathname, 200, {
+          traceId,
+          tenantId,
+          keyHint: auth.keyHint,
+          candidateId: candidate.id,
+          term: candidate.term,
+          reviewer: candidate.reviewedBy,
+        })
+        return sendJson(req, res, 200, {
+          ok: true,
+          candidate,
+          publishedHotwords: hotwordFlywheel.getPublishedHotwords(),
+          reqId,
+        })
+      }
+
+      const flywheelRejectMatch =
+        req.method === 'POST' ? pathname.match(/^\/v1\/flywheel\/candidates\/([^/]+)\/reject$/) : null
+      if (flywheelRejectMatch) {
+        const body = await readJsonBody(req, config.maxBodyBytes)
+        const tenantId = auth.tenantId || auth.keyHint || 'default'
+        const candidate = hotwordFlywheel.rejectCandidate(flywheelRejectMatch[1], {
+          reviewer: body.reviewer || auth.keyHint || 'operator',
+          reason: body.reason,
+        })
+        auditLog(reqId, pathname, 200, {
+          traceId,
+          tenantId,
+          keyHint: auth.keyHint,
+          candidateId: candidate.id,
+          term: candidate.term,
+          reason: candidate.rejectReason,
+        })
+        return sendJson(req, res, 200, { ok: true, candidate, reqId })
       }
 
       if (req.method === 'POST' && pathname === '/v1/asr/hotwords/from-schema') {
@@ -371,11 +474,12 @@ export function createPrismGateway(config, overrides = {}) {
           })
         }
 
-        const hotwords = Array.isArray(body.hotwords)
+        const callerHotwords = Array.isArray(body.hotwords)
           ? body.hotwords
           : body.schema
             ? extractHotwordsFromFormSchema(body.schema, body.extraHotwords)
             : []
+        const hotwords = mergePublishedHotwords(callerHotwords)
 
         const ac = new AbortController()
         req.once('close', () => {
@@ -399,6 +503,14 @@ export function createPrismGateway(config, overrides = {}) {
 
         const rawTranscript = String(result?.text || '').trim()
         const processed = postProcessTranscript(rawTranscript, hotwords)
+        for (const corr of processed.corrections) {
+          hotwordFlywheel.recordSignal({
+            term: corr.to,
+            variant: corr.from,
+            tenantId,
+            source: 'asr_correction',
+          })
+        }
         const totalMs = Date.now() - t0
         const durationSec = result?.durationSec ?? result?.duration ?? 0
         finopsMeter.recordUsage(tenantId, { kind: 'asr', audioSec: Math.max(0.5, Number(durationSec) || 0) })
@@ -993,7 +1105,16 @@ export function createPrismGateway(config, overrides = {}) {
           { timeoutMs: config.asr.timeoutMs, signal: ac.signal },
         )
         if (ac.signal.aborted) return
-        const processed = postProcessTranscript(String(result?.text || '').trim(), hotwords)
+        const effectiveWsHotwords = mergePublishedHotwords(hotwords)
+        const processed = postProcessTranscript(String(result?.text || '').trim(), effectiveWsHotwords)
+        for (const corr of processed.corrections) {
+          hotwordFlywheel.recordSignal({
+            term: corr.to,
+            variant: corr.from,
+            tenantId: wsTenantId,
+            source: 'ws_asr_correction',
+          })
+        }
         const asrMs = Date.now() - f0
         const durationSec = result?.durationSec ?? roundDuration(snap.length, sr)
         auditLog(sessionId, '/v2/asr/stream', 200, {

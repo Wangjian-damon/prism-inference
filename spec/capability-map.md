@@ -21,7 +21,7 @@
 | `identity-voice-policy` | **L5** | `prism-live` | 实名身份（SSO/JWT 角色与部门数据域）+ 3D-Speaker CAM++ 声纹置信度双因子策略引擎（RBAC/ABAC），守卫 `ExtensionHost` 高风险 `confirm-write` | `server/speakerService.ts`、`server/extensions/extensionHost.ts` | — | ✅ 已落地并过门禁 ([SPEC-identity-voice-policy.md](./SPEC-identity-voice-policy.md)) |
 | `finops-model-router` | **L5** | `prism-inference` | 推理网关多租户配额、音频分钟数/Token 用量计量、预算熔断与大小模型分级路由（简单引导走私有 4B/8B，复杂推理路由强模型，失败自动降级） | `gateway/rateLimit.mjs`、`gateway/queue.mjs`、`gateway/backends/llmProxy.mjs` | — | ✅ 已落地并过门禁 ([SPEC-finops-model-router.md](./SPEC-finops-model-router.md)) |
 | `audit-compliance-ledger` | **L5** | `prism-live` + `prism-inference` | 跨 L1~L4 统一 `traceId` 脱敏审计账本（声纹校验、脱敏工具入参、表单 `provenanceLedger`、工作流状态迁移与 HITL 批准证据），只追加 + 哈希链防篡改 | `gateway/server.mjs` (`auditLog`)、`formSchemaEngine.ts` (`provenanceLedger`) | `identity-voice-policy`, `workflow-orchestrator` | ✅ 已落地并过门禁 ([SPEC-audit-compliance-ledger.md](./SPEC-audit-compliance-ledger.md)) |
-| `eval-hotword-flywheel` | **L5** | `prism-inference` + `prism-live` | 脱敏回收 L1 `corrections` 纠偏明细与 L2/L3 人工改写、打断误触、P95 延迟与隐式负反馈，聚类产出候选行业热词与黄金评测用例，审核后热发布 | `gateway/hotwords.mjs`、`prism-live/server/benchmarkService.ts`、`benchmarks/golden-suite.json` | `audit-compliance-ledger`, `finops-model-router` | ⏳ 待写 Spec |
+| `eval-hotword-flywheel` | **L5** | `prism-inference` + `prism-live` | 脱敏回收 L1 `corrections` 纠偏明细与 L2/L3 人工改写、打断误触、P95 延迟与隐式负反馈，聚类产出候选行业热词与黄金评测用例，审核后热发布 | `gateway/hotwords.mjs`、`prism-live/server/benchmarkService.ts`、`benchmarks/golden-suite.json` | `audit-compliance-ledger`, `finops-model-router` | ✅ 已落地并过门禁 ([SPEC-eval-hotword-flywheel.md](./SPEC-eval-hotword-flywheel.md)) |
 
 ---
 
