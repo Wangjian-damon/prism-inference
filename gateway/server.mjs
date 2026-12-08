@@ -16,6 +16,7 @@
 import fs from 'node:fs'
 import http from 'node:http'
 import crypto from 'node:crypto'
+import { createAuditLedger, sanitizeAuditValue } from './auditLedger.mjs'
 import { createAuthenticator } from './auth.mjs'
 import { createFinOpsMeter, estimateTokenCount } from './finops.mjs'
 import { createTieredLlmRouter } from './modelRouter.mjs'
@@ -107,6 +108,8 @@ export function createPrismGateway(config, overrides = {}) {
     openWindowMs: config.finops?.circuitOpenWindowMs ?? 30_000,
   })
   const ttsClient = overrides.ttsClient || createTtsBackendClient(config.tts)
+  const auditLedger =
+    overrides.auditLedger || (config.auditLedgerPath ? createAuditLedger({ filePath: config.auditLedgerPath }) : null)
   const logger = overrides.logger || ((entry) => console.log(JSON.stringify(entry)))
   const startedAt = new Date().toISOString()
 
@@ -118,7 +121,8 @@ export function createPrismGateway(config, overrides = {}) {
 
   function buildCorsHeaders(req) {
     const base = {
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-Prism-Trace-Id, X-Prism-Tier',
+      'Access-Control-Expose-Headers': 'X-Prism-Req-Id, X-Prism-Trace-Id, X-Prism-Tenant, X-Prism-Model-Tier, X-Prism-Route-Degraded',
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     }
     if (corsWildcard) {
@@ -139,26 +143,54 @@ export function createPrismGateway(config, overrides = {}) {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
+      ...(req?._prismTraceId ? { 'X-Prism-Trace-Id': req._prismTraceId } : {}),
       ...buildCorsHeaders(req),
       ...extraHeaders,
     })
     res.end(JSON.stringify(payload))
   }
 
+  function inferAuditAction(route) {
+    if (route === '/v1/asr/transcribe') return 'l1.asr.transcribe'
+    if (route === '/v2/asr/stream') return 'l1.asr.stream'
+    if (route === '/v2/llm/chat/stream' || route === '/v1/chat/completions') return 'l1.llm.stream'
+    if (route === '/v2/tts/synthesize/stream' || route === '/v1/audio/speech') return 'l1.tts.stream'
+    if (route === '/v1/extract/structured') return 'l1.extract.structured'
+    if (route === '/v1/ocr/recognize') return 'l1.ocr.recognize'
+    return 'l1.gateway.request'
+  }
+
   function auditLog(reqId, route, status, extra = {}) {
     // 严格脱敏：绝不记录音频 Base64、API Key 或敏感明文
+    const cleanExtra = sanitizeAuditValue(extra) || {}
     logger({
       ts: new Date().toISOString(),
       service: 'prism-inference',
       reqId,
       route,
       status,
-      ...extra,
+      ...cleanExtra,
     })
+    if (auditLedger) {
+      auditLedger.append({
+        traceId: cleanExtra.traceId || reqId,
+        layer: 'L1_inference',
+        tenantId: cleanExtra.tenantId || 'default',
+        userId: cleanExtra.keyHint || 'gateway-client',
+        roles: ['service'],
+        voiceVerified: false,
+        action: inferAuditAction(route),
+        resource: route,
+        decision: status < 400 ? 'allow' : 'deny',
+        detail: { reqId, status, ...cleanExtra },
+      })
+    }
   }
 
   const server = http.createServer(async (req, res) => {
     const reqId = `req_${crypto.randomBytes(4).toString('hex')}`
+    const traceId = String(req.headers['x-prism-trace-id'] || '').trim() || reqId
+    req._prismTraceId = traceId
     const t0 = Date.now()
     const url = new URL(req.url || '/', `http://127.0.0.1:${config.port || 8080}`)
     const pathname = url.pathname
@@ -227,6 +259,39 @@ export function createPrismGateway(config, overrides = {}) {
           ...finopsMeter.snapshot(filterTenant),
           router: llmRouter.snapshot(),
         })
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/audit/events') {
+        if (!auditLedger) {
+          return sendJson(req, res, 200, { ok: true, enabled: false, total: 0, events: [] })
+        }
+        const reqTraceId = url.searchParams.get('traceId') || undefined
+        const reqAction = url.searchParams.get('action') || undefined
+        const reqLimit = Number(url.searchParams.get('limit'))
+        const scopedTenant =
+          auth.tenantId && auth.tenantId !== 'default'
+            ? auth.tenantId
+            : url.searchParams.get('tenantId') || undefined
+        const events = auditLedger.query({
+          tenantId: scopedTenant,
+          traceId: reqTraceId,
+          action: reqAction,
+          limit: Number.isFinite(reqLimit) && reqLimit > 0 ? reqLimit : 200,
+        })
+        return sendJson(req, res, 200, { ok: true, enabled: true, total: events.length, events })
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/audit/verify') {
+        if (!auditLedger) {
+          return sendJson(req, res, 200, {
+            ok: true,
+            enabled: false,
+            valid: true,
+            totalEntries: 0,
+            brokenAtSeq: null,
+          })
+        }
+        return sendJson(req, res, 200, { ok: true, enabled: true, ...auditLedger.verifyChain() })
       }
 
       // 3) 业务写入/推理路由执行单 Key 滑动窗口限流（防止单个异常调用方打满全局 GPU 队列）
@@ -339,6 +404,7 @@ export function createPrismGateway(config, overrides = {}) {
         finopsMeter.recordUsage(tenantId, { kind: 'asr', audioSec: Math.max(0.5, Number(durationSec) || 0) })
 
         auditLog(reqId, pathname, 200, {
+          traceId,
           keyHint: auth.keyHint,
           tenantId,
           backend: asrClient.id,
@@ -426,6 +492,7 @@ export function createPrismGateway(config, overrides = {}) {
             degraded: Boolean(route.degradedReason),
           })
           auditLog(reqId, pathname, 200, {
+            traceId,
             keyHint: auth.keyHint,
             tenantId,
             tier: route.tier,
@@ -476,6 +543,7 @@ export function createPrismGateway(config, overrides = {}) {
             Connection: 'keep-alive',
             'X-Accel-Buffering': 'no',
             'X-Prism-Req-Id': reqId,
+            'X-Prism-Trace-Id': traceId,
             'X-Prism-Tenant': tenantId,
             'X-Prism-Model-Tier': activeRoute.tier,
             ...(activeRoute.degradedReason ? { 'X-Prism-Route-Degraded': activeRoute.degradedReason } : {}),
@@ -538,6 +606,7 @@ export function createPrismGateway(config, overrides = {}) {
             res.end()
           }
           auditLog(reqId, pathname, 200, {
+            traceId,
             keyHint: auth.keyHint,
             tenantId,
             tier: route.tier,
@@ -608,6 +677,7 @@ export function createPrismGateway(config, overrides = {}) {
                       'Cache-Control': 'no-store',
                       'X-Accel-Buffering': 'no',
                       'X-Prism-Req-Id': reqId,
+                      'X-Prism-Trace-Id': traceId,
                       'X-Prism-Sample-Rate': String(meta.sampleRate || config.tts?.sampleRate || 24000),
                       ...buildCorsHeaders(req),
                     })
@@ -623,6 +693,7 @@ export function createPrismGateway(config, overrides = {}) {
               res.writeHead(200, {
                 'Content-Type': result.contentType || 'audio/pcm',
                 'X-Prism-Req-Id': reqId,
+                'X-Prism-Trace-Id': traceId,
                 'X-Prism-Sample-Rate': String(result.sampleRate || 24000),
                 ...buildCorsHeaders(req),
               })
@@ -631,6 +702,7 @@ export function createPrismGateway(config, overrides = {}) {
           }
           finopsMeter.recordUsage(tenantId, { kind: 'tts', ttsChars: text.length })
           auditLog(reqId, pathname, 200, {
+            traceId,
             keyHint: auth.keyHint,
             tenantId,
             backend: result.backend,
@@ -794,6 +866,8 @@ export function createPrismGateway(config, overrides = {}) {
     }
 
     const sessionId = `wss_${crypto.randomBytes(4).toString('hex')}`
+    const wsTraceId = String(req.headers['x-prism-trace-id'] || url.searchParams.get('traceId') || '').trim() || sessionId
+    const wsTenantId = auth.tenantId || auth.keyHint || 'default'
     let sampleRate = 16000
     let language = 'zh'
     let hotwords = []
@@ -923,6 +997,8 @@ export function createPrismGateway(config, overrides = {}) {
         const asrMs = Date.now() - f0
         const durationSec = result?.durationSec ?? roundDuration(snap.length, sr)
         auditLog(sessionId, '/v2/asr/stream', 200, {
+          traceId: wsTraceId,
+          tenantId: wsTenantId,
           keyHint: auth.keyHint,
           backend: asrClient.id,
           hotwordCount: hotwords.length,
