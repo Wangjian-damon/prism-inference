@@ -17,6 +17,8 @@ import fs from 'node:fs'
 import http from 'node:http'
 import crypto from 'node:crypto'
 import { createAuthenticator } from './auth.mjs'
+import { createFinOpsMeter, estimateTokenCount } from './finops.mjs'
+import { createTieredLlmRouter } from './modelRouter.mjs'
 import { BoundedGpuQueue } from './queue.mjs'
 import { createRateLimiter } from './rateLimit.mjs'
 import { extractHotwordsFromFormSchema, postProcessTranscript } from './hotwords.mjs'
@@ -91,9 +93,19 @@ export function createPrismGateway(config, overrides = {}) {
     defaultTimeoutMs: config.tts?.timeoutMs ?? 30000,
   })
   const rateLimiter = createRateLimiter({ maxPerMinute: config.rateLimitPerMin ?? 120 })
+  const finopsMeter = overrides.finopsMeter || createFinOpsMeter(config.finops || {})
 
   const asrClient = overrides.asrClient || createAsrBackendClient(config.asr)
   const llmClient = overrides.llmClient || createLlmProxyClient(config.llm)
+  const reasoningLlmClient =
+    overrides.reasoningLlmClient ||
+    (config.llmReasoning ? createLlmProxyClient(config.llmReasoning) : null)
+  const llmRouter = createTieredLlmRouter({
+    fastClient: llmClient,
+    reasoningClient: reasoningLlmClient,
+    circuitBreakerThreshold: config.finops?.circuitBreakerThreshold ?? 3,
+    openWindowMs: config.finops?.circuitOpenWindowMs ?? 30_000,
+  })
   const ttsClient = overrides.ttsClient || createTtsBackendClient(config.tts)
   const logger = overrides.logger || ((entry) => console.log(JSON.stringify(entry)))
   const startedAt = new Date().toISOString()
@@ -204,6 +216,16 @@ export function createPrismGateway(config, overrides = {}) {
             tts: ttsQueue.snapshot(),
           },
           rateLimit: rateLimiter.snapshot(),
+          router: llmRouter.snapshot(),
+        })
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/finops/usage') {
+        const filterTenant = url.searchParams.get('tenantId') || null
+        return sendJson(req, res, 200, {
+          ok: true,
+          ...finopsMeter.snapshot(filterTenant),
+          router: llmRouter.snapshot(),
         })
       }
 
@@ -251,6 +273,12 @@ export function createPrismGateway(config, overrides = {}) {
         const allowMockText = config.asr.backend === 'mock' && body.mockText !== undefined
         if (!audioBase64 && !allowMockText) {
           return sendJson(req, res, 400, { ok: false, code: 'MISSING_AUDIO', error: '缺少 audioBase64 参数', reqId })
+        }
+        const tenantId = auth.tenantId || auth.keyHint || 'default'
+        const asrQuota = finopsMeter.checkQuota(tenantId, { kind: 'asr', estimatedAudioSec: 1 })
+        if (!asrQuota.allowed) {
+          auditLog(reqId, pathname, asrQuota.status, { keyHint: auth.keyHint, tenantId, code: asrQuota.code })
+          return sendJson(req, res, asrQuota.status, { ok: false, code: asrQuota.code, error: asrQuota.message, reqId })
         }
 
         // partial 实时预览请求在 GPU 忙碌时快速让路返回 busy:true，避免挤占正式转写队列
@@ -307,9 +335,12 @@ export function createPrismGateway(config, overrides = {}) {
         const rawTranscript = String(result?.text || '').trim()
         const processed = postProcessTranscript(rawTranscript, hotwords)
         const totalMs = Date.now() - t0
+        const durationSec = result?.durationSec ?? result?.duration ?? 0
+        finopsMeter.recordUsage(tenantId, { kind: 'asr', audioSec: Math.max(0.5, Number(durationSec) || 0) })
 
         auditLog(reqId, pathname, 200, {
           keyHint: auth.keyHint,
+          tenantId,
           backend: asrClient.id,
           hotwordCount: hotwords.length,
           correctionCount: processed.corrections.length,
@@ -340,7 +371,23 @@ export function createPrismGateway(config, overrides = {}) {
         if (messages.length === 0) {
           return sendJson(req, res, 400, { ok: false, code: 'MISSING_MESSAGES', error: '缺少 messages 数组', reqId })
         }
+
+        const tenantId = auth.tenantId || auth.keyHint || 'default'
+        const estInputTokens = estimateTokenCount(messages)
+        const quota = finopsMeter.checkQuota(tenantId, { kind: 'llm', estimatedTokens: estInputTokens })
+        if (!quota.allowed) {
+          auditLog(reqId, pathname, quota.status, { keyHint: auth.keyHint, tenantId, code: quota.code })
+          return sendJson(req, res, quota.status, {
+            ok: false,
+            code: quota.code,
+            error: quota.message,
+            reqId,
+          })
+        }
+
         const wantStream = pathname === '/v2/llm/chat/stream' || body.stream !== false
+        const requestedTier = body.tier || req.headers['x-prism-tier']
+        const preferDegradeOnBudget = finopsMeter.isNearBudget(tenantId)
         const ac = new AbortController()
         res.once('close', () => {
           if (!res.writableEnded) ac.abort()
@@ -349,9 +396,10 @@ export function createPrismGateway(config, overrides = {}) {
         if (!wantStream) {
           let fullText = ''
           const collectedToolCalls = []
-          const { result, queueWaitMs, execMs } = await llmQueue.run(
+          const { result: routedOut, queueWaitMs, execMs } = await llmQueue.run(
             () =>
-              llmClient.streamChat({
+              llmRouter.executeStreamChat({
+                requestedTier,
                 messages,
                 model: body.model,
                 tools: body.tools,
@@ -360,6 +408,8 @@ export function createPrismGateway(config, overrides = {}) {
                 maxTokens: body.max_tokens,
                 timeoutMs: config.llm.timeoutMs,
                 signal: ac.signal,
+                allowedTiers: quota.policy.allowedTiers,
+                preferDegradeOnBudget,
                 onChunk(chunk) {
                   if (chunk.content) fullText += chunk.content
                   if (Array.isArray(chunk.toolCalls)) collectedToolCalls.push(...chunk.toolCalls)
@@ -367,33 +417,56 @@ export function createPrismGateway(config, overrides = {}) {
               }),
             { timeoutMs: config.llm.timeoutMs, signal: ac.signal },
           )
+          const { result, route } = routedOut
+          finopsMeter.recordUsage(tenantId, {
+            kind: 'llm',
+            inputTokens: estInputTokens,
+            outputTokens: estimateTokenCount(fullText),
+            tier: route.tier,
+            degraded: Boolean(route.degradedReason),
+          })
           auditLog(reqId, pathname, 200, {
             keyHint: auth.keyHint,
+            tenantId,
+            tier: route.tier,
+            degraded: route.degradedReason,
             model: result.model,
             stream: false,
             queueWaitMs,
             execMs,
           })
-          return sendJson(req, res, 200, {
-            id: `chatcmpl_${reqId}`,
-            object: 'chat.completion',
-            created: Math.floor(Date.now() / 1000),
-            model: result.model,
-            choices: [
-              {
-                index: 0,
-                message: {
-                  role: 'assistant',
-                  content: fullText,
-                  ...(collectedToolCalls.length > 0 ? { tool_calls: collectedToolCalls } : {}),
+          return sendJson(
+            req,
+            res,
+            200,
+            {
+              id: `chatcmpl_${reqId}`,
+              object: 'chat.completion',
+              created: Math.floor(Date.now() / 1000),
+              model: result.model,
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: 'assistant',
+                    content: fullText,
+                    ...(collectedToolCalls.length > 0 ? { tool_calls: collectedToolCalls } : {}),
+                  },
+                  finish_reason: collectedToolCalls.length > 0 ? 'tool_calls' : 'stop',
                 },
-                finish_reason: collectedToolCalls.length > 0 ? 'tool_calls' : 'stop',
-              },
-            ],
-          })
+              ],
+            },
+            {
+              'X-Prism-Tenant': tenantId,
+              'X-Prism-Model-Tier': route.tier,
+              ...(route.degradedReason ? { 'X-Prism-Route-Degraded': route.degradedReason } : {}),
+            },
+          )
         }
 
         let headersSent = false
+        let activeRoute = { tier: 'fast', degradedReason: null }
+        let streamedChars = 0
         const ensureSseHeaders = () => {
           if (headersSent || res.writableEnded) return
           headersSent = true
@@ -403,15 +476,19 @@ export function createPrismGateway(config, overrides = {}) {
             Connection: 'keep-alive',
             'X-Accel-Buffering': 'no',
             'X-Prism-Req-Id': reqId,
+            'X-Prism-Tenant': tenantId,
+            'X-Prism-Model-Tier': activeRoute.tier,
+            ...(activeRoute.degradedReason ? { 'X-Prism-Route-Degraded': activeRoute.degradedReason } : {}),
             ...buildCorsHeaders(req),
           })
           res.flushHeaders?.()
         }
 
         try {
-          const { result, queueWaitMs, execMs } = await llmQueue.run(
+          const { result: routedOut, queueWaitMs, execMs } = await llmQueue.run(
             () =>
-              llmClient.streamChat({
+              llmRouter.executeStreamChat({
+                requestedTier,
                 messages,
                 model: body.model,
                 tools: body.tools,
@@ -420,11 +497,19 @@ export function createPrismGateway(config, overrides = {}) {
                 maxTokens: body.max_tokens,
                 timeoutMs: config.llm.timeoutMs,
                 signal: ac.signal,
+                allowedTiers: quota.policy.allowedTiers,
+                preferDegradeOnBudget,
+                onRouteResolved(r) {
+                  activeRoute = r
+                },
                 onChunk(chunk) {
                   if (res.writableEnded || ac.signal.aborted) return
                   ensureSseHeaders()
                   const delta = {}
-                  if (chunk.content) delta.content = chunk.content
+                  if (chunk.content) {
+                    delta.content = chunk.content
+                    streamedChars += chunk.content.length
+                  }
                   if (Array.isArray(chunk.toolCalls) && chunk.toolCalls.length > 0) delta.tool_calls = chunk.toolCalls
                   const frame = {
                     id: `chatcmpl_${reqId}`,
@@ -438,6 +523,15 @@ export function createPrismGateway(config, overrides = {}) {
               }),
             { timeoutMs: config.llm.timeoutMs, signal: ac.signal },
           )
+          const { result, route } = routedOut
+          activeRoute = route
+          finopsMeter.recordUsage(tenantId, {
+            kind: 'llm',
+            inputTokens: estInputTokens,
+            outputTokens: Math.max(1, Math.ceil(streamedChars / 2)),
+            tier: route.tier,
+            degraded: Boolean(route.degradedReason),
+          })
           if (!res.writableEnded) {
             ensureSseHeaders()
             res.write('data: [DONE]\n\n')
@@ -445,6 +539,9 @@ export function createPrismGateway(config, overrides = {}) {
           }
           auditLog(reqId, pathname, 200, {
             keyHint: auth.keyHint,
+            tenantId,
+            tier: route.tier,
+            degraded: route.degradedReason,
             model: result.model,
             stream: true,
             ttftMs: result.ttftMs,
@@ -476,6 +573,12 @@ export function createPrismGateway(config, overrides = {}) {
         const text = String(body.text ?? body.input ?? '').trim()
         if (!text) {
           return sendJson(req, res, 400, { ok: false, code: 'MISSING_TEXT', error: '缺少 text / input 参数', reqId })
+        }
+        const tenantId = auth.tenantId || auth.keyHint || 'default'
+        const ttsQuota = finopsMeter.checkQuota(tenantId, { kind: 'tts' })
+        if (!ttsQuota.allowed) {
+          auditLog(reqId, pathname, ttsQuota.status, { keyHint: auth.keyHint, tenantId, code: ttsQuota.code })
+          return sendJson(req, res, ttsQuota.status, { ok: false, code: ttsQuota.code, error: ttsQuota.message, reqId })
         }
         const format = String(body.format || body.response_format || 'pcm').trim().toLowerCase()
         const ac = new AbortController()
@@ -526,8 +629,10 @@ export function createPrismGateway(config, overrides = {}) {
             }
             res.end()
           }
+          finopsMeter.recordUsage(tenantId, { kind: 'tts', ttsChars: text.length })
           auditLog(reqId, pathname, 200, {
             keyHint: auth.keyHint,
+            tenantId,
             backend: result.backend,
             firstByteMs: result.firstByteMs,
             totalBytes: result.totalBytes,

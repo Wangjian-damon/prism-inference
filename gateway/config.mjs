@@ -34,6 +34,21 @@ function posInt(raw, fallback, min = 1, max = 600000) {
   return Math.max(min, Math.min(max, Math.floor(n)))
 }
 
+function parseTenantPoliciesJson(raw) {
+  const text = String(raw || '').trim()
+  if (!text) return {}
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch (err) {
+    throw new Error(`Invalid PRISM_TENANT_POLICIES_JSON: ${err?.message || 'malformed JSON'}`)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid PRISM_TENANT_POLICIES_JSON: expected a JSON object keyed by tenantId')
+  }
+  return parsed
+}
+
 export function loadConfig(envOverride = null) {
   if (!envOverride) loadDotEnvIfPresent()
   const env = envOverride || process.env
@@ -71,6 +86,22 @@ export function loadConfig(envOverride = null) {
       maxConcurrency: posInt(env.PRISM_LLM_MAX_CONCURRENCY, 4, 1, 128),
       maxQueue: posInt(env.PRISM_LLM_MAX_QUEUE, 32, 0, 1000),
       timeoutMs: posInt(env.PRISM_LLM_TIMEOUT_MS, 60000, 1000, 300000),
+    },
+
+    llmReasoning: env.PRISM_LLM_REASONING_UPSTREAM_URL
+      ? {
+          upstreamUrl: String(env.PRISM_LLM_REASONING_UPSTREAM_URL).replace(/\/+$/, ''),
+          apiStyle: (env.PRISM_LLM_REASONING_API_STYLE || 'openai').trim().toLowerCase(),
+          model: env.PRISM_LLM_REASONING_MODEL || 'deepseek-reasoner',
+          apiKey: env.PRISM_LLM_REASONING_KEY || env.PRISM_LLM_UPSTREAM_KEY || '',
+          timeoutMs: posInt(env.PRISM_LLM_REASONING_TIMEOUT_MS, 90000, 1000, 300000),
+        }
+      : null,
+
+    finops: {
+      tenantPolicies: parseTenantPoliciesJson(env.PRISM_TENANT_POLICIES_JSON),
+      circuitBreakerThreshold: posInt(env.PRISM_LLM_CIRCUIT_THRESHOLD, 3, 1, 20),
+      circuitOpenWindowMs: posInt(env.PRISM_LLM_CIRCUIT_OPEN_MS, 30000, 1000, 600000),
     },
 
     ocr: {

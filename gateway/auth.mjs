@@ -1,13 +1,29 @@
 /**
- * Bearer Token 鉴权中间件（恒定时间比对防时序攻击，支持多 Key 无停机轮换）。
+ * Bearer Token 鉴权中间件（恒定时间比对防时序攻击，支持多 Key 无停机轮换与 `tenantId:apiKey` 租户归属）。
  */
 import crypto from 'node:crypto'
+
+const TENANT_PREFIX_RE = /^[a-zA-Z0-9_-]{1,48}$/
 
 function timingSafeMatch(a, b) {
   const bufA = Buffer.from(String(a || ''), 'utf8')
   const bufB = Buffer.from(String(b || ''), 'utf8')
   if (bufA.length !== bufB.length || bufA.length === 0) return false
   return crypto.timingSafeEqual(bufA, bufB)
+}
+
+function parseKeyEntry(raw, idx) {
+  const str = String(raw || '').trim()
+  const colon = str.indexOf(':')
+  if (colon > 0 && colon < str.length - 1) {
+    const maybeTenant = str.slice(0, colon).trim()
+    const maybeSecret = str.slice(colon + 1).trim()
+    if (TENANT_PREFIX_RE.test(maybeTenant) && maybeSecret.length > 0) {
+      return { tenantId: maybeTenant, keyHint: `${maybeTenant}#${idx + 1}`, secret: maybeSecret }
+    }
+  }
+  const fallbackId = `key#${idx + 1}`
+  return { tenantId: fallbackId, keyHint: fallbackId, secret: str }
 }
 
 export function extractBearerToken(req) {
@@ -20,13 +36,16 @@ export function extractBearerToken(req) {
 }
 
 export function createAuthenticator({ apiKeys = [], devOpenAuth = false }) {
-  const keys = apiKeys.filter(Boolean)
+  const entries = apiKeys
+    .map((k) => String(k || '').trim())
+    .filter(Boolean)
+    .map((raw, idx) => parseKeyEntry(raw, idx))
 
   return function authenticate(req) {
-    if (devOpenAuth && keys.length === 0) {
-      return { ok: true, keyHint: 'dev-open' }
+    if (devOpenAuth && entries.length === 0) {
+      return { ok: true, keyHint: 'dev-open', tenantId: 'dev-open' }
     }
-    if (keys.length === 0) {
+    if (entries.length === 0) {
       return {
         ok: false,
         status: 503,
@@ -43,9 +62,10 @@ export function createAuthenticator({ apiKeys = [], devOpenAuth = false }) {
         message: '缺少鉴权凭据：请在请求头提供 Authorization: Bearer <API_KEY>',
       }
     }
-    for (let i = 0; i < keys.length; i++) {
-      if (timingSafeMatch(token, keys[i])) {
-        return { ok: true, keyHint: `key#${i + 1}` }
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]
+      if (timingSafeMatch(token, entry.secret)) {
+        return { ok: true, keyHint: entry.keyHint, tenantId: entry.tenantId }
       }
     }
     return {
